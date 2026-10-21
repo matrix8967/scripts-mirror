@@ -31,6 +31,18 @@ elif [[ "${ID}" =~ "fedora" ]] || [[ "${ID_LIKE}" =~ "fedora" ]]; then
 elif [[ "${ID}" =~ "arch" ]] || [[ "${ID_LIKE}" =~ "arch" ]]; then
 	sudo pacman -S $MANJARO
 
+elif [[ "${ID}" =~ "ubuntu" ]] || [[ "${ID_LIKE}" =~ "ubuntu" ]]; then
+    sudo mv /etc/apt/apt.conf.d/20apt-esm-hook.conf /etc/apt/apt.conf.d/20apt-esm-hook.conf.disabled
+    cat <<EOF | sudo tee /etc/apt/preferences.d/nosnap.pref
+    # To prevent repository packages from triggering the installation of Snap,
+    # this file forbids snapd from being installed by APT.
+
+    Package: snapd
+    Pin: release a=*
+    Pin-Priority: -10
+EOF
+    sudo apt -o APT::Get::Always-Include-Phased-Updates=true upgrade
+
 else
 	msg "Unknown system ID: ${ID}"
 	exit 1
