@@ -300,6 +300,8 @@ log_context_snapshot() {
 
     _ctx "identity" id
     _ctx "sudo"     printf 'SUDO_USER=%s HOME=%s\n' "${SUDO_USER:-}" "${HOME:-}"
+    _ctx "target user" printf 'TARGET_USER=%s TARGET_UID=%s TARGET_GID=%s TARGET_HOME=%s runtime_dir=%s\n' \
+        "$TARGET_USER" "$TARGET_UID" "$TARGET_GID" "$TARGET_HOME" "$(target_runtime_dir || echo none)"
     _ctx "kernel"   uname -a
     _ctx "os"       cat /etc/os-release
     _ctx "bash"     printf '%s\n' "$BASH_VERSION"
@@ -391,6 +393,106 @@ _log_finalize() {
 }
 
 # ---------------------------------------------------------------
+# target user
+#
+# The scripts usually run as root (sudo) so /etc and other users' files
+# are readable, but "home" and every per-user probe (dconf, flatpak --user,
+# systemctl --user, pipx, cargo, ...) must describe the human whose
+# machine this is, not root. sudo resets HOME to /root, so $HOME and
+# $EUID are never used for that. Everything per-user goes through
+# TARGET_* and as_target instead.
+# ---------------------------------------------------------------
+TARGET_USER="" TARGET_UID="" TARGET_GID="" TARGET_HOME="" TARGET_PATH=""
+TARGET_USER_EXPLICIT=0
+
+resolve_target_user() {
+    # resolve_target_user [user]
+    # Without an argument: the user who invoked sudo/doas/pkexec, else
+    # whoever is running the script.
+    local u="${1:-}" ent
+    if [[ -n "$u" ]]; then
+        TARGET_USER_EXPLICIT=1
+    elif (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != root ]]; then
+        u="$SUDO_USER"
+    elif (( EUID == 0 )) && [[ -n "${DOAS_USER:-}" && "${DOAS_USER}" != root ]]; then
+        u="$DOAS_USER"
+    elif (( EUID == 0 )) && [[ -n "${PKEXEC_UID:-}" && "${PKEXEC_UID}" != 0 ]]; then
+        u="$(id -un "$PKEXEC_UID" 2>/dev/null)" || die "cannot resolve PKEXEC_UID=$PKEXEC_UID"
+    else
+        u="$(id -un)"
+    fi
+
+    ent="$(getent passwd "$u")" || die "unknown user: $u"
+    IFS=: read -r TARGET_USER _ TARGET_UID TARGET_GID _ TARGET_HOME _ <<<"$ent"
+    [[ -n "$TARGET_HOME" && "$TARGET_HOME" == /* ]] \
+        || die "user $TARGET_USER has no usable home directory in passwd ('$TARGET_HOME')"
+
+    if (( EUID != 0 && TARGET_UID != EUID )); then
+        die "--user $TARGET_USER: reading another user's files needs root (run with sudo)"
+    fi
+
+    # Per-user tool dirs first, so probes find ~/.local/bin/pipx,
+    # ~/.cargo/bin/cargo etc. even though sudo's secure_path drops them.
+    local h="$TARGET_HOME"
+    TARGET_PATH="$h/.local/bin:$h/.cargo/bin:$h/go/bin:$h/.asdf/shims:$h/.asdf/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
+}
+
+target_is_self() { [[ "$TARGET_UID" == "$EUID" ]]; }
+
+target_runtime_dir() {
+    # Prints /run/user/<uid> when the target has a live systemd user
+    # instance (logged in, or lingering); returns 1 otherwise.
+    local rt="/run/user/$TARGET_UID"
+    [[ -d "$rt" ]] && printf '%s' "$rt"
+}
+
+target_have_cmd() {
+    # command -v as the target would see it (their PATH, not root's).
+    ( PATH="$TARGET_PATH"; command -v "$1" ) &>/dev/null
+}
+
+as_target() {
+    # as_target <cmd...> — run a command as the target user, with their
+    # HOME and, when they have a session, their XDG_RUNTIME_DIR and D-Bus
+    # session bus (dconf writes, gnome-extensions, systemctl --user and
+    # flatpak --user all need those). Stdout/stderr pass through, so this
+    # composes with run_capture. PATH is TARGET_PATH in every branch, so
+    # whatever target_have_cmd found is what runs.
+    local -a envs=(
+        "HOME=$TARGET_HOME" "USER=$TARGET_USER" "LOGNAME=$TARGET_USER"
+        "PATH=$TARGET_PATH" "LANG=${LANG:-C.UTF-8}"
+    )
+    local rt
+    if rt="$(target_runtime_dir)"; then
+        envs+=("XDG_RUNTIME_DIR=$rt")
+        [[ -S "$rt/bus" ]] && envs+=("DBUS_SESSION_BUS_ADDRESS=unix:path=$rt/bus")
+    fi
+    [[ -n "${DISPLAY:-}" ]] && envs+=("DISPLAY=$DISPLAY")
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] && envs+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+    (
+        # Tools that stat or write the cwd misbehave in /root.
+        cd "$TARGET_HOME" 2>/dev/null || cd /
+        if target_is_self; then
+            exec env "${envs[@]}" "$@"
+        elif have_cmd runuser; then
+            exec runuser -u "$TARGET_USER" -- env "${envs[@]}" "$@"
+        elif have_cmd setpriv; then
+            exec setpriv --reuid="$TARGET_UID" --regid="$TARGET_GID" --init-groups \
+                env "${envs[@]}" "$@"
+        else
+            exec sudo -u "$TARGET_USER" -- env "${envs[@]}" "$@"
+        fi
+    )
+}
+
+log_target_user() {
+    local rt
+    rt="$(target_runtime_dir)" || rt="none (not logged in: desktop and systemctl --user probes will be partial)"
+    log_info "target user: $TARGET_USER (uid $TARGET_UID, gid $TARGET_GID, home $TARGET_HOME)"
+    log_info "target user session: $rt"
+}
+
+# ---------------------------------------------------------------
 # destination URL handling (file://, smb://, cifs://, nfs://, plain path)
 # ---------------------------------------------------------------
 REMOTE_MOUNT_DIR=""
@@ -434,8 +536,10 @@ mount_remote() {
 
             require_cmd mount.cifs cifs-utils
             local uid gid opts
-            uid="$(id -u)"
-            gid="$(id -g)"
+            # Files on the share show up as owned by the target user, so the
+            # backup stays usable by that user after the run.
+            uid="${TARGET_UID:-$(id -u)}"
+            gid="${TARGET_GID:-$(id -g)}"
             opts="rw,uid=${uid},gid=${gid},iocharset=utf8,vers=3.0"
             if [[ -n "${SMB_CREDENTIALS:-}" ]]; then
                 opts+=",credentials=$SMB_CREDENTIALS"

@@ -2,7 +2,7 @@
 # backup-system.sh — distro-agnostic, encrypted, compressed system backup.
 #
 # Captures package inventories, desktop/session metadata, system snapshot,
-# and rsync-staged tarballs of /etc, $HOME, and selected custom paths.
+# and rsync-staged tarballs of /etc, the target user's home, and custom paths.
 # Each archive is streamed through zstd and encrypted with GPG.
 #
 # Default mode is --dry-run; pass --execute to actually write to disk.
@@ -46,6 +46,7 @@ DEBUG=0
 COMPUTE_ETA=1
 ETA_BUDGET=90               # total seconds the ETA probe may consume
 HEARTBEAT_INTERVAL=15       # seconds between "still working" messages
+TARGET_USER_ARG=""          # --user; default: the user who ran sudo
 
 # Sections in default order. Each one may be skipped via --skip.
 declare -a ALL_SECTIONS=(packages desktop system etc home custom)
@@ -95,6 +96,11 @@ CONTENT
     --skip LIST         Comma-separated sections to skip.
     --custom-path PATH  Add an extra absolute path to the 'custom' archive.
                         Repeatable.
+    --user NAME         Whose home and per-user state (dconf, flatpak --user,
+                        systemctl --user, pipx, cargo, ...) to capture.
+                        Default: the user who ran sudo/doas/pkexec, else the
+                        current user. As root without sudo (su -, root
+                        login), 'home' requires --user.
 
 REMOTE / TRANSPORT
     --smb-credentials FILE
@@ -178,6 +184,8 @@ parse_args() {
             --skip=*)          _apply_skip "${1#*=}"; shift ;;
             --custom-path)     CUSTOM_PATHS+=("$2"); shift 2 ;;
             --custom-path=*)   CUSTOM_PATHS+=("${1#*=}"); shift ;;
+            --user)            TARGET_USER_ARG="$2"; shift 2 ;;
+            --user=*)          TARGET_USER_ARG="${1#*=}"; shift ;;
             --smb-credentials) SMB_CREDENTIALS="$2"; shift 2 ;;
             --smb-credentials=*) SMB_CREDENTIALS="${1#*=}"; shift ;;
             --zstd-level)      ZSTD_LEVEL="$2"; shift 2 ;;
@@ -252,15 +260,14 @@ configure_gpg_env() {
         t="$(tty 2>/dev/null || true)"
         [[ "$t" == /dev/* ]] && export GPG_TTY="$t"
     fi
-    # When run via sudo, point gpg at the original user's keyring; otherwise
-    # asymmetric mode would look in /root/.gnupg and fail to find the key.
-    if [[ -n "${SUDO_USER:-}" && -z "${GNUPGHOME:-}" && $EUID -eq 0 ]]; then
-        local user_home user_gnupg
-        user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
-        user_gnupg="${user_home}/.gnupg"
+    # When run as root for another user, point gpg at that user's keyring;
+    # otherwise asymmetric mode would look in /root/.gnupg and fail to find
+    # the key. (gpg itself still runs as root; reworked in Phase B.)
+    if ! target_is_self && [[ -z "${GNUPGHOME:-}" ]]; then
+        local user_gnupg="$TARGET_HOME/.gnupg"
         if [[ -d "$user_gnupg" ]]; then
             export GNUPGHOME="$user_gnupg"
-            log_info "running under sudo: GNUPGHOME=$GNUPGHOME (using $SUDO_USER's keyring)"
+            log_info "running as root: GNUPGHOME=$GNUPGHOME (using $TARGET_USER's keyring)"
         fi
     fi
 }
@@ -378,7 +385,7 @@ compute_eta_if_requested() {
         local -a probe_sources=()
         case "$s" in
             etc)    probe_sources=(/etc) ;;
-            home)   probe_sources=("$HOME") ;;
+            home)   probe_sources=("$TARGET_HOME") ;;
             custom) probe_sources=("${CUSTOM_PATHS[@]}") ;;
             *)      total_bytes=$((total_bytes + 524288))   # inventory: ~0.5MB guess
                     continue ;;
@@ -483,7 +490,7 @@ preflight_root_advisory() {
 
     log_warn "running as non-root: secrets in /etc (shadow, sudoers, NetworkManager system-connections, etc.) are unreadable and will be skipped"
     log_warn "for a complete capture, rerun with sudo:"
-    log_warn "  sudo --preserve-env=GNUPGHOME,HOME,GPG_TTY $0 $*"
+    log_warn "  sudo --preserve-env=GNUPGHOME,GPG_TTY $0 $*"
 }
 
 # ---------------------------------------------------------------
@@ -614,6 +621,17 @@ validate_args() {
     if ! [[ "$HEARTBEAT_INTERVAL" =~ ^[0-9]+$ ]]; then
         die "--heartbeat must be a non-negative integer (got: $HEARTBEAT_INTERVAL)"
     fi
+    local s
+    for s in "${SECTIONS[@]}"; do
+        [[ "$s" == home ]] || continue
+        # Root with no sudo/doas/pkexec caller (su -, root login) resolves
+        # to root itself. Backing up /root as "home" is almost never what
+        # a migration wants, so it has to be asked for.
+        if [[ "$TARGET_UID" == 0 ]] && (( ! TARGET_USER_EXPLICIT )); then
+            die "running as root with no sudo caller: 'home' would back up /root. Pass --user NAME (or --user root if /root really is what you want)."
+        fi
+        [[ -d "$TARGET_HOME" ]] || die "home directory of $TARGET_USER does not exist: $TARGET_HOME"
+    done
     if [[ -n "$LINK_DEST" && ! -d "$LINK_DEST" ]]; then
         die "--link-dest does not exist or is not a directory: $LINK_DEST"
     fi
@@ -691,14 +709,15 @@ section_packages() {
         run_capture "$out/apk-world.txt" apk info -e
     fi
 
-    # Flatpak
+    # Flatpak: as the target user, so their --user installation is listed
+    # next to the system one (as root it would list root's instead).
     if have_cmd flatpak; then
         run_capture "$out/flatpak.txt" \
-            flatpak list --columns=application,origin,branch,arch --app
+            as_target flatpak list --columns=application,origin,branch,arch --app
         run_capture "$out/flatpak-runtimes.txt" \
-            flatpak list --columns=application,origin,branch,arch --runtime
+            as_target flatpak list --columns=application,origin,branch,arch --runtime
         run_capture "$out/flatpak-remotes.txt" \
-            flatpak remotes --columns=name,url
+            as_target flatpak remotes --columns=name,url
     fi
 
     # Snap
@@ -706,26 +725,29 @@ section_packages() {
         run_capture "$out/snap.txt" snap list
     fi
 
+    # Per-user toolchains from here on: looked up on the target's PATH
+    # (~/.local/bin, ~/.cargo/bin, ...) and run as the target user.
+
     # pipx
-    if have_cmd pipx; then
-        run_capture "$out/pipx.txt" pipx list --short
+    if target_have_cmd pipx; then
+        run_capture "$out/pipx.txt" as_target pipx list --short
     fi
 
     # cargo
-    if have_cmd cargo; then
-        run_capture "$out/cargo.txt" cargo install --list
+    if target_have_cmd cargo; then
+        run_capture "$out/cargo.txt" as_target cargo install --list
     fi
 
     # rustup
-    if have_cmd rustup; then
-        run_capture "$out/rustup-toolchains.txt" rustup toolchain list
+    if target_have_cmd rustup; then
+        run_capture "$out/rustup-toolchains.txt" as_target rustup toolchain list
     fi
 
     # go (read modules baked into binaries under $GOPATH/bin)
-    if have_cmd go; then
+    if target_have_cmd go; then
         local gopath
-        gopath="$(go env GOPATH 2>/dev/null || true)"
-        : "${gopath:=$HOME/go}"
+        gopath="$(as_target go env GOPATH 2>/dev/null || true)"
+        : "${gopath:=$TARGET_HOME/go}"
         if [[ -d "$gopath/bin" ]]; then
             local -a bins=()
             mapfile -t bins < <(find "$gopath/bin" -maxdepth 1 -type f -executable 2>/dev/null)
@@ -733,7 +755,7 @@ section_packages() {
                 if dry; then
                     log_dry "go version -m ${bins[*]} > $out/go.txt"
                 else
-                    go version -m "${bins[@]}" 2>/dev/null \
+                    as_target go version -m "${bins[@]}" 2>/dev/null \
                         | awk '/^\tpath\t/ {print $2}' \
                         | sort -u >"$out/go.txt" || true
                 fi
@@ -741,20 +763,21 @@ section_packages() {
         fi
     fi
 
-    # npm globals (best-effort; npm prints to stderr without --silent)
-    if have_cmd npm; then
-        run_capture "$out/npm-global.txt" npm ls -g --depth=0 --silent
+    # npm globals (best-effort; npm prints to stderr without --silent).
+    # The global prefix is often per-user (~/.npm-global, nvm).
+    if target_have_cmd npm; then
+        run_capture "$out/npm-global.txt" as_target npm ls -g --depth=0 --silent
     fi
 
-    # gem
-    if have_cmd gem; then
-        run_capture "$out/gem-user.txt" gem list --no-versions
+    # gem (system gems plus the target's --user-install gems)
+    if target_have_cmd gem; then
+        run_capture "$out/gem-user.txt" as_target gem list --no-versions
     fi
 
     # asdf
-    if have_cmd asdf; then
-        run_capture "$out/asdf-current.txt" asdf current
-        run_capture "$out/asdf-plugins.txt" asdf plugin list --urls
+    if target_have_cmd asdf; then
+        run_capture "$out/asdf-current.txt" as_target asdf current
+        run_capture "$out/asdf-plugins.txt" as_target asdf plugin list --urls
     fi
 
     log_ok "[packages] done"
@@ -768,23 +791,41 @@ section_desktop() {
     mkdir_p "$out"
     log_info "[desktop] capturing session metadata"
 
+    # sudo strips the XDG_* session variables, so fall back to what logind
+    # knows about the target user's graphical session.
+    local sid="" s_type="" s_desktop=""
+    if have_cmd loginctl; then
+        sid="$(loginctl show-user "$TARGET_UID" -p Display --value 2>/dev/null || true)"
+        if [[ -n "$sid" ]]; then
+            s_type="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+            s_desktop="$(loginctl show-session "$sid" -p Desktop --value 2>/dev/null || true)"
+        fi
+    fi
     if dry; then
         log_dry "write $out/session.env"
     else
         cat >"$out/session.env" <<EOF
+TARGET_USER=$TARGET_USER
 XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-}
-XDG_SESSION_DESKTOP=${XDG_SESSION_DESKTOP:-}
-XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-}
+XDG_SESSION_DESKTOP=${XDG_SESSION_DESKTOP:-$s_desktop}
+XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-$s_type}
 DESKTOP_SESSION=${DESKTOP_SESSION:-}
 GDMSESSION=${GDMSESSION:-}
 WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}
 DISPLAY=${DISPLAY:-}
+LOGIND_DISPLAY_SESSION=$sid
 EOF
     fi
+    if [[ -n "$sid" ]]; then
+        run_capture "$out/loginctl-display-session.txt" loginctl show-session "$sid"
+    fi
 
-    have_cmd dconf            && run_capture "$out/dconf-dump.ini"      dconf dump /
-    have_cmd gnome-extensions && run_capture "$out/gnome-extensions.txt" gnome-extensions list --enabled
-    have_cmd gsettings        && run_capture "$out/gsettings-schemas.txt" gsettings list-schemas
+    # All as the target user. dconf reads ~/.config/dconf/user directly;
+    # gnome-extensions needs their session bus, which as_target passes
+    # through when they are logged in.
+    have_cmd dconf            && run_capture "$out/dconf-dump.ini"        as_target dconf dump /
+    have_cmd gnome-extensions && run_capture "$out/gnome-extensions.txt"  as_target gnome-extensions list --enabled
+    have_cmd gsettings        && run_capture "$out/gsettings-schemas.txt" as_target gsettings list-schemas
     have_cmd kwriteconfig5    && run_capture "$out/kde-version.txt"     kwriteconfig5 --help
 
     # Common WM/DE detect (non-fatal probes)
@@ -792,7 +833,7 @@ EOF
         run_capture "$out/loginctl-sessions.txt" loginctl list-sessions --no-legend
     fi
     if have_cmd xrdb && [[ -n "${DISPLAY:-}" ]]; then
-        run_capture "$out/xrdb-query.txt" xrdb -query
+        run_capture "$out/xrdb-query.txt" as_target xrdb -query
     fi
 
     log_ok "[desktop] done"
@@ -825,7 +866,7 @@ section_system() {
     have_cmd hostnamectl  && run_capture "$out/hostnamectl.txt"     hostnamectl
     have_cmd systemctl    && run_capture "$out/systemd-units.txt"   systemctl list-unit-files --no-pager
     have_cmd systemctl    && run_capture "$out/systemd-enabled.txt" systemctl list-unit-files --state=enabled --no-pager
-    have_cmd systemctl    && run_capture "$out/systemd-user.txt"    systemctl --user list-unit-files --no-pager
+    have_cmd systemctl    && run_capture "$out/systemd-user.txt"    as_target systemctl --user list-unit-files --no-pager
 
     log_ok "[system] done"
 }
@@ -1035,7 +1076,11 @@ write_manifest() {
         printf '  "tool": "%s",\n'         "$SCRIPT"
         printf '  "hostname": "%s",\n'     "$hostname"
         printf '  "kernel": "%s",\n'       "$kernel"
-        printf '  "user": "%s",\n'         "${USER:-$(id -un)}"
+        printf '  "user": "%s",\n'         "$TARGET_USER"
+        printf '  "user_uid": %s,\n'       "$TARGET_UID"
+        printf '  "user_gid": %s,\n'       "$TARGET_GID"
+        printf '  "user_home": "%s",\n'    "$TARGET_HOME"
+        printf '  "run_as": "%s",\n'       "$(id -un)"
         printf '  "started_at": "%s",\n'   "${SESSION_STARTED_AT:-}"
         printf '  "completed_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf '  "destination": "%s",\n'  "$session_dir"
@@ -1177,6 +1222,7 @@ main() {
     local -a original_argv=("$@")
 
     parse_args "$@"
+    resolve_target_user "$TARGET_USER_ARG"
 
     if (( DEBUG )); then
         log_info "debug mode: enabling shell trace"
@@ -1195,6 +1241,7 @@ main() {
     log_start backup "${original_argv[@]}"
 
     validate_args
+    log_target_user
     warn_if_unencrypted          # before any heavy work, so the user sees it
     detect_tools
     preflight_root_advisory "${original_argv[@]}"
@@ -1203,7 +1250,7 @@ main() {
     resolve_dest "$DEST"
     DEST="${DEST%/}"                       # strip trailing slash so paths don't end up like /path//session
     [[ -d "$DEST" ]] || mkdir_p "$DEST"
-    log_context_snapshot "$DEST" /etc "$HOME" "${CUSTOM_PATHS[@]}"
+    log_context_snapshot "$DEST" /etc "$TARGET_HOME" "${CUSTOM_PATHS[@]}"
 
     SESSION_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     local session_name session_dir
@@ -1228,7 +1275,7 @@ main() {
             desktop)  section_desktop  "$session_dir" ;;
             system)   section_system   "$session_dir" ;;
             etc)      archive_section  etc    "$session_dir" /etc ;;
-            home)     archive_section  home   "$session_dir" "$HOME" ;;
+            home)     archive_section  home   "$session_dir" "$TARGET_HOME" ;;
             custom)   archive_section  custom "$session_dir" "${CUSTOM_PATHS[@]}" ;;
             *)        log_warn "unknown section: $s (ignored)" ;;
         esac
