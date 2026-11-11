@@ -285,8 +285,11 @@ setup_passphrase() {
         if (( rc != 0 )); then tui_explain_rc "$rc"; exit 1; fi
     else
         log_info "symmetric encryption: enter passphrase (used for every archive in this run)"
-        printf 'Passphrase: ' >&2; IFS= read -rs p1; printf '\n' >&2
-        printf 'Confirm:    ' >&2; IFS= read -rs p2; printf '\n' >&2
+        # Prompt on the terminal directly: fd 2 is the line-buffered log
+        # pipe, which would hold back a prompt that has no trailing newline.
+        { : </dev/tty; } 2>/dev/null || die "symmetric mode needs a terminal for the passphrase prompt"
+        printf 'Passphrase: ' >/dev/tty; IFS= read -rs p1 </dev/tty; printf '\n' >/dev/tty
+        printf 'Confirm:    ' >/dev/tty; IFS= read -rs p2 </dev/tty; printf '\n' >/dev/tty
     fi
 
     [[ "$p1" == "$p2" ]] || die "passphrases do not match"
@@ -340,8 +343,8 @@ start_heartbeat() {
             local now=${EPOCHSECONDS:-$(date +%s)}
             elapsed=$((now - start_ts))
             h=$((elapsed / 3600)); m=$(( (elapsed % 3600) / 60 )); s=$((elapsed % 60))
-            printf '%s[work]%s %s … still running (%dh%02dm%02ds elapsed)\n' \
-                "$C_DIM" "$C_RST" "$msg" "$h" "$m" "$s" >&2
+            printf '%(%F %T)T %s[work]%s %s … still running (%dh%02dm%02ds elapsed)\n' \
+                -1 "$C_DIM" "$C_RST" "$msg" "$h" "$m" "$s" >&2
         done
     ) &
     HEARTBEAT_PID=$!
@@ -1187,6 +1190,10 @@ main() {
         run_walkthrough
     fi
 
+    # Start the run log after the walkthrough (whiptail owns the terminal
+    # until then) and before anything that can fail.
+    log_start backup "${original_argv[@]}"
+
     validate_args
     warn_if_unencrypted          # before any heavy work, so the user sees it
     detect_tools
@@ -1196,12 +1203,14 @@ main() {
     resolve_dest "$DEST"
     DEST="${DEST%/}"                       # strip trailing slash so paths don't end up like /path//session
     [[ -d "$DEST" ]] || mkdir_p "$DEST"
+    log_context_snapshot "$DEST" /etc "$HOME" "${CUSTOM_PATHS[@]}"
 
     SESSION_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     local session_name session_dir
     session_name="$(hostname 2>/dev/null || echo host)-$(date -u +%Y-%m-%dT%H%M%SZ)"
     session_dir="$DEST/$session_name"
     mkdir_p "$session_dir"
+    dry || log_attach_session "$session_dir"
 
     log_info "session: $session_dir"
     log_info "mode:    $(dry_label)"
