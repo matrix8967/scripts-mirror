@@ -20,7 +20,10 @@ __pycache__/
 .gvfs/
 .dbus/
 .Xauthority
-core
+# Numbered core dumps only. A bare "core" pattern matched every folder
+# named core (common in source trees: src/core, crates/core) and git refs
+# for branches named core. Modern distros send crashes to
+# systemd-coredump under /var/lib, not $HOME.
 core.[0-9]*
 
 # ---- ssh agent / runtime sockets are not files; rsync skips sockets, but be explicit ----
@@ -33,6 +36,11 @@ core.[0-9]*
 .local/share/containers/storage/
 .local/share/containers/cache/
 .config/containers/storage/
+# Rootless Docker: image layers and build cache can be pulled again;
+# named volumes can hold real state. First match wins, so the include
+# has to come before the exclude.
++ .local/share/docker/volumes/
+- .local/share/docker/*
 .local/share/libvirt/
 .local/share/gnome-boxes/
 
@@ -119,6 +127,11 @@ go/pkg/mod/cache/
 .stack/programs/
 .stack/snapshots/
 .local/share/virtualenvs/
+# pipx venvs are built against this distro's Python and break on another
+# one; the packages inventory records `pipx list` for reinstalling.
+.local/pipx/venvs/
+.local/pipx/shared/
+.local/pipx/.cache/
 .pyenv/versions/*/lib/python*/site-packages/__pycache__/
 
 # ---- builds inside arbitrary project trees ----
@@ -130,14 +143,14 @@ target/x86_64-*/
 target/aarch64-*/
 .next/cache/
 .nuxt/
-dist/
-build/
+# No dist/ or build/: unanchored, they also matched folders tracked in git
+# (electron build/ assets, packaging dist/) and any such folder outside a
+# code tree. Restored repos would show tracked files as deleted.
 .tox/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
-coverage/
 htmlcov/
 .terraform/
 .pulumi/
