@@ -47,6 +47,9 @@ COMPUTE_ETA=1
 ETA_BUDGET=90               # total seconds the ETA probe may consume
 HEARTBEAT_INTERVAL=15       # seconds between "still working" messages
 TARGET_USER_ARG=""          # --user; default: the user who ran sudo
+SPACE_CHECK=1               # refuse to start when the destination is too small
+ALLOW_UNENCRYPTED_DEST=0    # --no-encrypt onto a non-LUKS destination
+DEST_IS_REMOTE=0
 
 # Sections in default order. Each one may be skipped via --skip.
 declare -a ALL_SECTIONS=(packages desktop system etc home custom)
@@ -84,6 +87,11 @@ ENCRYPTION
                         is already encrypted (LUKS, encrypted NAS, BitLocker)
                         or for low-security data (router configs etc.).
                         Anyone with read access can read the contents.
+                        Refused unless the destination sits on a LUKS/
+                        dm-crypt device; see --allow-unencrypted-dest.
+    --allow-unencrypted-dest
+                        Accept --no-encrypt onto a destination that is not
+                        on dm-crypt (plain USB disk, NAS share).
     --encrypt-all       Encrypt the package/system inventories too.
                         (Default: leave them as plain text so you can read
                         them on a fresh install before decrypting anything.)
@@ -125,12 +133,20 @@ INTERFACE
     --debug             set -x style trace + diagnostic output. Use this
                         when the TUI seems to exit without explanation.
 
+PREFLIGHT (runs in dry-run too)
+    Before any data is copied the script refuses a destination that is
+    inside a source, on vfat/exfat/ntfs, unencrypted with --no-encrypt, or
+    too small for the measured workload. With --execute it also takes a
+    systemd sleep/lid-switch inhibitor for the length of the run and warns
+    when on battery.
+    --no-space-check    Skip the free-space check. The size measurement is
+                        then capped by --eta-budget.
+
 ETA / PROGRESS
-    --no-eta            Skip the pre-flight workload estimate. The backup
-                        still runs; you just don't get a time projection.
-    --eta-budget SEC    Max seconds the ETA probe may consume. Default: 90.
-                        Hits the cap → ETA labelled "incomplete" and the
-                        backup proceeds anyway.
+    --no-eta            Don't print a time projection.
+    --eta-budget SEC    Max seconds the size probe may take when
+                        --no-space-check is set. Default: 90. (With the
+                        space check on, the probe always runs to the end.)
     --heartbeat SEC     How often to log "still working" during the tar/zstd
                         pipeline (rsync has its own progress line). 0 = off.
                         Default: 15.
@@ -177,6 +193,8 @@ parse_args() {
             --gpg-recipient=*) GPG_RECIPIENT="${1#*=}"; shift ;;
             --gpg-symmetric)   GPG_SYMMETRIC=1; shift ;;
             --no-encrypt)      NO_ENCRYPT=1; shift ;;
+            --allow-unencrypted-dest) ALLOW_UNENCRYPTED_DEST=1; shift ;;
+            --no-space-check)  SPACE_CHECK=0; shift ;;
             --encrypt-all)     ENCRYPT_ALL=1; shift ;;
             --include)         IFS=',' read -ra SECTIONS <<<"$2"; shift 2 ;;
             --include=*)       IFS=',' read -ra SECTIONS <<<"${1#*=}"; shift ;;
@@ -367,19 +385,29 @@ stop_heartbeat() {
 add_cleanup_hook stop_heartbeat
 
 # ---------------------------------------------------------------
-# Pre-flight ETA — best-effort estimate; hard-capped at ETA_BUDGET seconds.
-# Uses `rsync --dry-run --stats` per archive section because that's the
-# only probe that honours our excludes (du would dramatically over-count
-# .cache / node_modules / Steam libraries).
+# Workload measurement: one `rsync --dry-run --stats` per archive
+# section, because that is the only probe that honours the exclude
+# files (du would badly over-count .cache, node_modules, Steam libraries).
+# The free-space check and the ETA both read the result.
+#
+# With the space check on, the probe has no time limit: a capped probe
+# could under-count and let a too-small disk through. With only the ETA
+# wanted, it is capped at ETA_BUDGET seconds as before.
 # ---------------------------------------------------------------
-compute_eta_if_requested() {
-    (( COMPUTE_ETA )) || return 0
-    dry && return 0          # in dry-run the user is already previewing
+declare -A SECTION_BYTES=() SECTION_FILES=()
+WORKLOAD_BYTES=0 WORKLOAD_FILES=0 WORKLOAD_MAX_SECTION=0
+WORKLOAD_INCOMPLETE=0 WORKLOAD_MEASURED=0
 
-    local deadline=$(($(date +%s) + ETA_BUDGET))
-    log_info "estimating workload (cap: ${ETA_BUDGET}s; pass --no-eta to skip)"
+measure_workload() {
+    (( SPACE_CHECK || COMPUTE_ETA )) || return 0
+    local deadline=0
+    if (( SPACE_CHECK )); then
+        log_info "measuring what will be copied (rsync dry-run over the sources; no time limit while the space check is on)"
+    else
+        deadline=$(( $(date +%s) + ETA_BUDGET ))
+        log_info "estimating workload (cap: ${ETA_BUDGET}s; pass --no-eta to skip)"
+    fi
 
-    local total_bytes=0 total_files=0 incomplete=0
     local s
     for s in "${SECTIONS[@]}"; do
         local -a probe_sources=()
@@ -387,7 +415,9 @@ compute_eta_if_requested() {
             etc)    probe_sources=(/etc) ;;
             home)   probe_sources=("$TARGET_HOME") ;;
             custom) probe_sources=("${CUSTOM_PATHS[@]}") ;;
-            *)      total_bytes=$((total_bytes + 524288))   # inventory: ~0.5MB guess
+            *)      SECTION_BYTES[$s]=524288; SECTION_FILES[$s]=50   # inventory: ~0.5 MB guess
+                    WORKLOAD_BYTES=$((WORKLOAD_BYTES + 524288))
+                    WORKLOAD_FILES=$((WORKLOAD_FILES + 50))
                     continue ;;
         esac
 
@@ -398,11 +428,15 @@ compute_eta_if_requested() {
         done
         (( ${#present[@]} )) || continue
 
-        local remaining=$((deadline - $(date +%s)))
-        if (( remaining < 3 )); then
-            incomplete=1
-            log_warn "[eta] section '$s' skipped — ETA budget exhausted"
-            continue
+        local -a limit=()
+        if (( deadline )); then
+            local remaining=$((deadline - $(date +%s)))
+            if (( remaining < 3 )); then
+                WORKLOAD_INCOMPLETE=1
+                log_warn "[measure] section '$s' skipped: ETA budget exhausted"
+                continue
+            fi
+            limit=(timeout "$remaining")
         fi
 
         local -a probe_args=(
@@ -415,30 +449,46 @@ compute_eta_if_requested() {
             etc|custom)  probe_args+=(--exclude-from="$SCRIPT_DIR/excludes-system.txt") ;;
         esac
 
-        local probe_out="" probe_rc=0
-        # Send to a sentinel destination — --dry-run never writes, so the
-        # path doesn't need to exist or be writable.
-        probe_out="$(timeout "$remaining" rsync "${probe_args[@]}" \
-            "${present[@]}" /tmp/scrolls-eta-probe-target/ 2>/dev/null)" || probe_rc=$?
+        local probe_out="" probe_rc=0 started=$SECONDS
+        # A big home takes minutes to walk and prints nothing until done;
+        # say what is happening and keep a heartbeat so it can't pass for
+        # a hang.
+        log_info "[measure] $s: scanning ${present[*]}"
+        start_heartbeat "[measure] $s: scanning file tree"
+        # --dry-run never writes, so the sentinel target needn't exist.
+        # rc 23/24 (unreadable/vanished files) still print valid stats.
+        probe_out="$("${limit[@]}" rsync "${probe_args[@]}" \
+            "${present[@]}" /tmp/scrolls-measure-target/ 2>/dev/null)" || probe_rc=$?
+        stop_heartbeat
 
         if (( probe_rc == 124 )); then
-            log_warn "[eta] section '$s' probe timed out ($remaining s) — ETA will be a lower bound"
-            incomplete=1
+            log_warn "[measure] section '$s' probe timed out: ETA will be a lower bound"
+            WORKLOAD_INCOMPLETE=1
             continue
         fi
 
         local section_bytes section_files
         section_bytes="$(awk '/^Total file size:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
         section_files="$(awk '/^Number of files:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
-        section_bytes="${section_bytes:-0}"
-        section_files="${section_files:-0}"
-        log_info "[eta] $s: $section_files files, $(human_bytes "$section_bytes")"
-        total_bytes=$((total_bytes + section_bytes))
-        total_files=$((total_files + section_files))
+        if ! [[ "$section_bytes" =~ ^[0-9]+$ && "$section_files" =~ ^[0-9]+$ ]]; then
+            log_warn "[measure] section '$s': could not read rsync stats (rc=$probe_rc)"
+            WORKLOAD_INCOMPLETE=1
+            continue
+        fi
+        SECTION_BYTES[$s]=$section_bytes
+        SECTION_FILES[$s]=$section_files
+        log_info "[measure] $s: $section_files files, $(human_bytes "$section_bytes") ($((SECONDS - started))s)"
+        WORKLOAD_BYTES=$((WORKLOAD_BYTES + section_bytes))
+        WORKLOAD_FILES=$((WORKLOAD_FILES + section_files))
+        (( section_bytes > WORKLOAD_MAX_SECTION )) && WORKLOAD_MAX_SECTION=$section_bytes
     done
+    WORKLOAD_MEASURED=1
+}
 
-    if (( total_bytes == 0 )); then
-        log_info "[eta] no measurable data — skipping estimate"
+print_eta() {
+    (( COMPUTE_ETA && WORKLOAD_MEASURED )) || return 0
+    if (( WORKLOAD_BYTES == 0 )); then
+        log_info "[eta] no measurable data: skipping estimate"
         return 0
     fi
 
@@ -461,19 +511,143 @@ compute_eta_if_requested() {
         fi
     fi
 
-    local eta_seconds=$(( total_bytes / (throughput_mb * 1024 * 1024) ))
+    local eta_seconds=$(( WORKLOAD_BYTES / (throughput_mb * 1024 * 1024) ))
     (( eta_seconds < 1 )) && eta_seconds=1
     local h=$((eta_seconds / 3600))
     local m=$(( (eta_seconds % 3600) / 60 ))
     local _s=$((eta_seconds % 60))
 
-    log_info "[eta] total workload: $total_files files, $(human_bytes "$total_bytes")"
+    log_info "[eta] total workload: $WORKLOAD_FILES files, $(human_bytes "$WORKLOAD_BYTES")"
     local label="${h}h ${m}m ${_s}s"
-    if (( incomplete )); then
-        log_warn "[eta] estimated minimum time: $label  (incomplete — actual will be larger)"
+    if (( WORKLOAD_INCOMPLETE )); then
+        log_warn "[eta] estimated minimum time: $label  (incomplete: actual will be larger)"
     else
         log_info "[eta] estimated time: $label  (assumes ~${throughput_mb} MB/s; coarse estimate)"
     fi
+}
+
+# ---------------------------------------------------------------
+# Preflight: everything that can be known to fail is checked before
+# hours of work start. Runs in dry-run too, so a preview shows the
+# refusal instead of hiding it.
+# ---------------------------------------------------------------
+preflight_dest_not_in_sources() {
+    # A destination inside a source makes the backup copy itself (and the
+    # staging tree, recursively) until the disk is full.
+    local d s src
+    d="$(realpath -m -- "$DEST")"
+    for s in "${SECTIONS[@]}"; do
+        local -a srcs=()
+        case "$s" in
+            etc)    srcs=(/etc) ;;
+            home)   srcs=("$TARGET_HOME") ;;
+            custom) srcs=("${CUSTOM_PATHS[@]}") ;;
+            *)      continue ;;
+        esac
+        for src in "${srcs[@]}"; do
+            [[ -e "$src" ]] || continue
+            if path_is_within "$d" "$(realpath -e -- "$src")"; then
+                die "destination $DEST is inside the '$s' source $src: the backup would copy itself. Use a destination outside $src (e.g. the external disk's mount point)."
+            fi
+        done
+    done
+}
+
+preflight_dest_fs() {
+    if (( DEST_IS_REMOTE )) && dry; then
+        log_dry "remote share is not mounted in dry-run: filesystem, encryption and free-space checks run with --execute"
+        return 0
+    fi
+    if ! dest_mount_info "$DEST"; then
+        log_warn "findmnt unavailable: skipping destination filesystem and encryption checks"
+        return 0
+    fi
+    log_info "destination filesystem: $DEST_FSTYPE on $DEST_SOURCE (mounted at $DEST_TARGET)"
+
+    case "$DEST_FSTYPE" in
+        vfat|msdos|fat|exfat|ntfs|ntfs3|fuseblk|fuse.*)
+            die "destination filesystem is $DEST_FSTYPE. The staging copy needs Unix owners, permissions, symlinks, hardlinks and xattrs, and vfat caps files at 4 GiB, so the backup would be silently incomplete. Use ext4 (inside LUKS), xfs or btrfs." ;;
+        tmpfs|ramfs)
+            log_warn "destination is $DEST_FSTYPE: it is held in RAM and gone at reboot" ;;
+    esac
+
+    (( NO_ENCRYPT )) || return 0
+    if block_chain_has_crypt "$DEST_SOURCE"; then
+        log_ok "destination is on dm-crypt/LUKS: plain archives are encrypted at rest"
+    elif (( ALLOW_UNENCRYPTED_DEST )); then
+        log_warn "destination $DEST_SOURCE is NOT encrypted and --no-encrypt is set: archives are readable by anyone holding the disk (--allow-unencrypted-dest)"
+    else
+        die "--no-encrypt, but $DEST_SOURCE ($DEST_FSTYPE) is not on a LUKS/dm-crypt device: anyone holding the disk could read the backup. Use an encrypted destination, drop --no-encrypt, or pass --allow-unencrypted-dest."
+    fi
+}
+
+preflight_space() {
+    if (( ! SPACE_CHECK )); then
+        log_warn "free-space check disabled (--no-space-check)"
+        return 0
+    fi
+    if (( DEST_IS_REMOTE )) && dry; then return 0; fi
+    (( WORKLOAD_MEASURED )) || return 0
+    (( WORKLOAD_INCOMPLETE )) && log_warn "free-space check covers only the sections that could be measured (see above)"
+
+    # Archive mode peak: earlier archives + this section's uncompressed
+    # staging copy + its archive (never larger than the staging copy, give
+    # or take a few bytes). So total + largest section bounds it; with
+    # --keep-staging every staging tree stays, so 2 x total. Plus 5%
+    # and 64 MiB for metadata, logs and manifests.
+    local need
+    if (( KEEP_STAGING )); then
+        need=$(( 2 * WORKLOAD_BYTES ))
+    else
+        need=$(( WORKLOAD_BYTES + WORKLOAD_MAX_SECTION ))
+    fi
+    need=$(( need + need / 20 + 67108864 ))
+
+    local p avail itotal ifree need_inodes
+    p="$(_existing_parent "$DEST")"
+    avail="$(df -P -B1 -- "$p" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if ! [[ "$avail" =~ ^[0-9]+$ ]]; then
+        log_warn "could not read free space for $p: skipping free-space check"
+        return 0
+    fi
+    if (( avail < need )); then
+        die "not enough space on the destination: $(human_bytes "$avail") free at $p, this run needs about $(human_bytes "$need") ($(human_bytes "$WORKLOAD_BYTES") of data; archive mode stages an uncompressed copy next to each archive). Free space, use a bigger disk, back up fewer sections, or --no-space-check if you know better."
+    fi
+    log_ok "free space: $(human_bytes "$avail") available, about $(human_bytes "$need") needed"
+
+    # Staging needs one inode per file. btrfs and some network
+    # filesystems report 0 total inodes (dynamic); skip those.
+    read -r itotal ifree < <(df -P -i -- "$p" 2>/dev/null | awk 'NR==2 {print $2, $4}')
+    if [[ "${itotal:-0}" =~ ^[0-9]+$ && "${ifree:-}" =~ ^[0-9]+$ ]] && (( itotal > 0 )); then
+        need_inodes=$(( WORKLOAD_FILES + WORKLOAD_FILES / 20 + 1000 ))
+        if (( ifree < need_inodes )); then
+            die "not enough inodes on the destination: $ifree free, about $need_inodes needed for $WORKLOAD_FILES files"
+        fi
+    fi
+}
+
+preflight_power() {
+    read_power_state
+    case "$POWER_STATE" in
+        ac)      log_info "power: on AC" ;;
+        battery) log_warn "power: ON BATTERY (${BATTERY_PERCENT:-?}%). A multi-hour backup should run plugged in; a dying battery ends the run regardless of inhibitors." ;;
+        *)       log_info "power: no battery found" ;;
+    esac
+
+    dry && return 0
+    if take_sleep_inhibitor "backup to $DEST in progress"; then
+        log_ok "suspend, idle actions and lid-close are inhibited until this run ends (check: systemd-inhibit --list)"
+    else
+        log_warn "could not take a systemd sleep inhibitor: the machine may suspend mid-run. Disable automatic suspend and keep the lid open until this finishes."
+    fi
+}
+
+preflight() {
+    preflight_dest_not_in_sources
+    preflight_dest_fs
+    preflight_power
+    measure_workload
+    preflight_space
 }
 
 # Non-root advisory — when /etc or /root paths are in the section list and
@@ -1247,10 +1421,12 @@ main() {
     preflight_root_advisory "${original_argv[@]}"
     setup_passphrase
 
+    [[ "$DEST" =~ ^(smb|cifs|nfs):// ]] && DEST_IS_REMOTE=1
     resolve_dest "$DEST"
     DEST="${DEST%/}"                       # strip trailing slash so paths don't end up like /path//session
-    [[ -d "$DEST" ]] || mkdir_p "$DEST"
     log_context_snapshot "$DEST" /etc "$TARGET_HOME" "${CUSTOM_PATHS[@]}"
+    preflight                              # before anything is created on the destination
+    [[ -d "$DEST" ]] || mkdir_p "$DEST"
 
     SESSION_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     local session_name session_dir
@@ -1265,7 +1441,7 @@ main() {
         log_warn "DRY RUN — no files will be written. Pass --execute to commit."
     fi
 
-    compute_eta_if_requested
+    print_eta
 
     # Run requested sections
     local s

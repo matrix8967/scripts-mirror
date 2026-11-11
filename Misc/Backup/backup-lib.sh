@@ -493,6 +493,88 @@ log_target_user() {
 }
 
 # ---------------------------------------------------------------
+# preflight helpers (policy lives in the calling script)
+# ---------------------------------------------------------------
+DEST_FSTYPE="" DEST_SOURCE="" DEST_TARGET=""
+
+dest_mount_info() {
+    # dest_mount_info <path> — sets DEST_FSTYPE/DEST_SOURCE/DEST_TARGET for
+    # the filesystem the path is (or would be) on. Returns 1 without findmnt.
+    DEST_FSTYPE="" DEST_SOURCE="" DEST_TARGET=""
+    have_cmd findmnt || return 1
+    local p
+    p="$(_existing_parent "$1")"
+    DEST_FSTYPE="$(findmnt -no FSTYPE -T "$p" 2>/dev/null | head -n1)"
+    DEST_SOURCE="$(findmnt -no SOURCE -T "$p" 2>/dev/null | head -n1)"
+    DEST_TARGET="$(findmnt -no TARGET -T "$p" 2>/dev/null | head -n1)"
+    [[ -n "$DEST_FSTYPE" ]]
+}
+
+block_chain_has_crypt() {
+    # block_chain_has_crypt <device> — true when the device or anything it
+    # sits on is a dm-crypt mapping (LUKS, LVM-on-LUKS, LUKS-on-LVM, ...).
+    local src="${1%%\[*}"            # btrfs reports /dev/x[/subvol]
+    [[ "$src" == /dev/* ]] && have_cmd lsblk || return 1
+    lsblk -s -r -n -o TYPE "$src" 2>/dev/null | grep -qx crypt
+}
+
+path_is_within() {
+    # path_is_within <path> <dir> — both already canonical (realpath).
+    [[ "$1" == "$2" || "$1" == "${2%/}/"* ]]
+}
+
+POWER_STATE=""        # ac | battery | unknown
+BATTERY_PERCENT=""
+read_power_state() {
+    # Laptops expose a Mains adapter and/or USB-C (type USB) supplies;
+    # any of them online means external power.
+    POWER_STATE="unknown" BATTERY_PERCENT=""
+    local d type have_batt=0 on_ac=0
+    for d in /sys/class/power_supply/*; do
+        [[ -r "$d/type" ]] || continue
+        type="$(<"$d/type")"
+        case "$type" in
+            Mains|USB*)
+                [[ -r "$d/online" && "$(<"$d/online")" == 1 ]] && on_ac=1 ;;
+            Battery)
+                # Peripherals (mice, headsets) also report Battery; only
+                # count system batteries.
+                [[ -r "$d/scope" && "$(<"$d/scope")" == Device ]] && continue
+                have_batt=1
+                [[ -z "$BATTERY_PERCENT" && -r "$d/capacity" ]] && BATTERY_PERCENT="$(<"$d/capacity")" ;;
+        esac
+    done
+    if (( on_ac )); then POWER_STATE=ac
+    elif (( have_batt )); then POWER_STATE=battery
+    fi
+}
+
+SLEEP_INHIBIT_PID=""
+take_sleep_inhibitor() {
+    # take_sleep_inhibitor <why> — block suspend, idle actions and the lid
+    # switch until this script exits. The lock is held by a helper that
+    # exits on its own when this shell does (tail --pid), so a SIGKILLed
+    # run can't leave the machine unable to sleep.
+    have_cmd systemd-inhibit || return 1
+    systemd-inhibit --what=sleep:idle:handle-lid-switch --mode=block \
+        --who="scrolls backup" --why="$1" \
+        tail --pid=$$ -f /dev/null &
+    SLEEP_INHIBIT_PID=$!
+    sleep 0.5
+    if ! kill -0 "$SLEEP_INHIBIT_PID" 2>/dev/null; then
+        wait "$SLEEP_INHIBIT_PID" 2>/dev/null || true
+        SLEEP_INHIBIT_PID=""
+        return 1
+    fi
+}
+release_sleep_inhibitor() {
+    [[ -n "$SLEEP_INHIBIT_PID" ]] || return 0
+    kill "$SLEEP_INHIBIT_PID" 2>/dev/null || true
+    SLEEP_INHIBIT_PID=""
+}
+add_cleanup_hook release_sleep_inhibitor
+
+# ---------------------------------------------------------------
 # destination URL handling (file://, smb://, cifs://, nfs://, plain path)
 # ---------------------------------------------------------------
 REMOTE_MOUNT_DIR=""
