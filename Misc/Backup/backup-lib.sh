@@ -206,6 +206,7 @@ LOG_ORIG_FD=""
 LOG_PIPE_PID=""
 LOG_SESSION_DIR=""
 declare -ga LOG_WATCH_PATHS=()
+declare -ga LOG_EXTRA_FILES=()     # also copied into the session dir on exit
 
 log_start() {
     # log_start <tool-name> [argv...]
@@ -382,6 +383,12 @@ _log_finalize() {
         if cp -f "$LOG_FILE" "$LOG_SESSION_DIR/run.log" 2>/dev/null \
             && cp -f "$LOG_CONTEXT_FILE" "$LOG_SESSION_DIR/run-context.txt" 2>/dev/null; then
             chmod 0444 "$LOG_SESSION_DIR/run.log" "$LOG_SESSION_DIR/run-context.txt" 2>/dev/null || true
+            local f
+            for f in "${LOG_EXTRA_FILES[@]}"; do
+                [[ -f "$f" ]] || continue
+                cp -f "$f" "$LOG_SESSION_DIR/" 2>/dev/null \
+                    && chmod 0444 "$LOG_SESSION_DIR/${f##*/}" 2>/dev/null || true
+            done
         else
             log_warn "could not copy logs into $LOG_SESSION_DIR (destination gone or read-only?)"
         fi
@@ -516,6 +523,26 @@ block_chain_has_crypt() {
     local src="${1%%\[*}"            # btrfs reports /dev/x[/subvol]
     [[ "$src" == /dev/* ]] && have_cmd lsblk || return 1
     lsblk -s -r -n -o TYPE "$src" 2>/dev/null | grep -qx crypt
+}
+
+list_encrypted_mounts() {
+    # Mounted filesystems that sit on dm-crypt, one per line:
+    #   <mountpoint> TAB <source> TAB <fstype> TAB <avail bytes>
+    # Skips the filesystem holding the target's home (that's the system
+    # disk, never a backup destination) and non-POSIX filesystems.
+    have_cmd findmnt || return 0
+    local target src fstype avail home_mnt="" seen=" "
+    [[ -n "${TARGET_HOME:-}" ]] && home_mnt="$(findmnt -no TARGET -T "$TARGET_HOME" 2>/dev/null || true)"
+    while read -r target src fstype; do
+        target="$(printf '%b' "$target")"       # findmnt -r escapes spaces as \x20
+        case "$fstype" in ext4|ext3|xfs|btrfs|f2fs) ;; *) continue ;; esac
+        [[ "$target" == "$home_mnt" || "$target" == / ]] && continue
+        [[ "$seen" == *" ${src%%\[*} "* ]] && continue    # btrfs subvolumes of one device
+        block_chain_has_crypt "$src" || continue
+        seen+="${src%%\[*} "
+        avail="$(df -P -B1 -- "$target" 2>/dev/null | awk 'NR==2 {print $4}')"
+        printf '%s\t%s\t%s\t%s\n' "$target" "${src%%\[*}" "$fstype" "${avail:-0}"
+    done < <(findmnt -rn -o TARGET,SOURCE,FSTYPE 2>/dev/null)
 }
 
 path_is_within() {
@@ -691,6 +718,17 @@ sha256_dir() {
     ( cd "$root" && find . -type f \! -name SHA256SUMS \! -name SHA256SUMS.sig \
         -print0 | LC_ALL=C sort -z \
         | xargs -0 sha256sum )
+}
+
+json_str() {
+    # json_str <text> — print <text> as a JSON string literal (quoted).
+    local t="$1"
+    t="${t//\\/\\\\}"
+    t="${t//\"/\\\"}"
+    t="${t//$'\n'/\\n}"
+    t="${t//$'\t'/\\t}"
+    t="${t//$'\r'/\\r}"
+    printf '"%s"' "$t"
 }
 
 human_bytes() {
