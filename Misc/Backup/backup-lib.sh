@@ -228,6 +228,7 @@ log_start() {
         return 0
     fi
 
+    log_grant_target_read "$LOG_FILE" "$LOG_CONTEXT_FILE"
     {
         printf 'started : %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'argv    : %q' "$0"; printf ' %q' "$@"; printf '\n'
@@ -263,6 +264,14 @@ log_start() {
     (( ${#detach[@]} )) || log_warn "setsid not found: Ctrl-C may kill the run log before cleanup runs"
 
     log_info "run log: $LOG_FILE"
+}
+
+log_grant_target_read() {
+    # log_grant_target_read <file...> — let the user being backed up read
+    # the run's logs (ACL), so following a run needs no sudo. Nobody else.
+    [[ -n "${TARGET_UID:-}" && "${TARGET_UID}" != 0 ]] || return 0
+    have_cmd setfacl || return 0
+    setfacl -m "u:$TARGET_UID:r" "$@" 2>/dev/null || true
 }
 
 log_attach_session() {

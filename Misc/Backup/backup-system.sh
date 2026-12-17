@@ -52,7 +52,7 @@ ALLOW_UNENCRYPTED_DEST=0    # --no-encrypt onto a non-LUKS destination
 DEST_IS_REMOTE=0
 MODE="archive"              # archive | mirror
 CROSS_FS=0                  # mirror: follow mounts below the sources
-VERIFY_MODE="quick"         # mirror: none | quick | checksum
+VERIFY_MODE="auto"          # mirror: auto | none | quick | checksum
 declare -a USER_EXCLUDES=() # --exclude-from FILE (home section)
 
 # Sections in default order. Each one may be skipped via --skip.
@@ -109,11 +109,18 @@ MODE
                           <dest>/<host>/mirror/{home/<user>,etc,custom/...}
                         Needs ~1x the data size. Rerunning resumes and only
                         copies what changed. A COMPLETE file is written
-                        only when every section copied and verified.
+                        only when every section copied (and verified, when
+                        a verify pass runs; see --verify).
                         Requires root. No gpg layer (the disk is encrypted).
-    --verify MODE       mirror: none | quick (default: rsync itemize pass,
-                        compares size+mtime) | checksum (re-reads all data;
-                        hours on a large home).
+    --verify MODE       mirror: auto (default) | quick | checksum | none.
+                        quick = an rsync itemize pass over everything
+                        (size+mtime, owners, perms, ACLs, xattrs); checksum
+                        also re-reads all data (hours on a large home).
+                        auto = quick on the first run into an empty mirror,
+                        skipped on later runs: every pass walks the whole
+                        mirror (~30+ min on a USB hard disk with millions
+                        of files), and rsync already checksums each file
+                        it transfers.
     --cross-fs          mirror: also descend into other filesystems mounted
                         below a source (default: stay on one filesystem, so
                         NFS/sshfs/FUSE mounts inside home are not copied).
@@ -577,9 +584,10 @@ print_eta() {
     # signal, not a precise SLO.
     local throughput_mb
     if [[ "$MODE" == mirror ]]; then
-        # Plain copy, limited by the disk. ~75 MB/s is what a 1.5 TB home
-        # with 14M files reached onto a USB LUKS disk.
-        throughput_mb=75
+        # Plain copy. The first real run (1.5 TiB, 14M files, USB disk on
+        # LUKS, ACLs + xattrs) averaged ~40 MB/s; small files dominate.
+        # Resumed runs only copy the changes, so they are far shorter.
+        throughput_mb=40
     elif (( NO_ENCRYPT )); then
         if   (( ZSTD_LEVEL <= 3 ));  then throughput_mb=300
         elif (( ZSTD_LEVEL <= 9 ));  then throughput_mb=180
@@ -605,7 +613,13 @@ print_eta() {
     if (( WORKLOAD_INCOMPLETE )); then
         log_warn "[eta] estimated minimum time: $label  (incomplete: actual will be larger)"
     else
-        log_info "[eta] estimated time: $label  (assumes ~${throughput_mb} MB/s; coarse estimate)"
+        local extra=""
+        if [[ "$MODE" == mirror ]] && (( MIRROR_RERUN )); then
+            extra=", plus walking source and mirror once (~30+ min for millions of files on a USB hard disk)"
+        elif [[ "$MODE" == mirror ]]; then
+            extra=", plus a verify pass"
+        fi
+        log_info "[eta] estimated time: $label  (assumes ~${throughput_mb} MB/s; coarse estimate$extra)"
     fi
 }
 
@@ -629,8 +643,13 @@ print_eta() {
 HOST_DIR="" MIRROR_DIR="" RUN_TS="" RUN_LOG_DIR="" RSYNC_LOG=""
 declare -a MIRROR_ARGS=()
 declare -a JOB_SECTION=() JOB_SRC=() JOB_DST=()
-declare -A JOB_RC=() JOB_VERIFY=()
+declare -A JOB_RC=() JOB_VERIFY=() JOB_V_NEW=() JOB_V_CHANGED=() JOB_V_DELETED=() JOB_V_META=()
 MIRROR_LOCK_FD=""
+MIRROR_RERUN=0          # an earlier run left a manifest in this host folder
+MIRROR_PREV_BYTES=0 MIRROR_PREV_FILES=0 MIRROR_PREV_SRC=""
+SOURCE_BYTES=0 SOURCE_FILES=0
+EFFECTIVE_VERIFY=""     # what --verify auto resolved to for this run
+declare -A JOB_BYTES=()
 
 mirror_layout() {
     local host
@@ -687,34 +706,79 @@ mirror_rsync_args() {
     esac
 }
 
+mirror_load_previous() {
+    # Later runs must not walk the whole mirror just to measure (on a USB
+    # hard disk that is ~30+ min for 14M files). The last run records how
+    # much the mirror holds; that, plus a scan of the source alone, is
+    # enough to bound the space this run can need.
+    MIRROR_RERUN=0 MIRROR_PREV_BYTES=0 MIRROR_PREV_FILES=0 MIRROR_PREV_SRC=""
+    local m="$HOST_DIR/manifest.json" v
+    [[ -f "$m" ]] || return 0
+    MIRROR_RERUN=1
+    v="$(sed -n 's/^ *"mirror_bytes": *\([0-9][0-9]*\).*/\1/p' "$m" | head -n1)"
+    if [[ -n "$v" ]]; then
+        MIRROR_PREV_BYTES=$v MIRROR_PREV_SRC="manifest"
+    else
+        # Manifest from before mirror_bytes was recorded: use the disk's
+        # used space. Exact when the disk holds only this mirror; if it
+        # holds other data too, the estimate errs low, and a disk that
+        # fills mid-run just stops rsync (no COMPLETE; rerun resumes).
+        MIRROR_PREV_BYTES="$(df -P -B1 -- "$HOST_DIR" 2>/dev/null | awk 'NR==2 {print $3}')"
+        [[ "$MIRROR_PREV_BYTES" =~ ^[0-9]+$ ]] || MIRROR_PREV_BYTES=0
+        MIRROR_PREV_SRC="disk used space (manifest predates mirror_bytes)"
+    fi
+    v="$(sed -n 's/^ *"mirror_files": *\([0-9][0-9]*\).*/\1/p' "$m" | head -n1)"
+    [[ -n "$v" ]] && MIRROR_PREV_FILES=$v
+    return 0
+}
+
 measure_mirror() {
     # What a mirror run still has to copy: the same rsync, dry-run, aimed
     # at the existing mirror. First run = everything; a resumed run = only
     # what is missing or changed.
     local i probe_dst probe_out probe_rc started bytes files
+    (( MIRROR_RERUN )) && log_info "[measure] later run: scanning the sources only (the mirror itself is not walked)"
     for i in "${!JOB_SRC[@]}"; do
         mirror_rsync_args "${JOB_SECTION[$i]}"
         probe_dst="${JOB_DST[$i]}"
-        [[ -d "$probe_dst" ]] || probe_dst="/tmp/scrolls-measure-target-$$"
+        if (( MIRROR_RERUN )) || [[ ! -d "$probe_dst" ]]; then
+            probe_dst="/tmp/scrolls-measure-target-$$"
+        fi
         log_info "[measure] ${JOB_SECTION[$i]}: scanning ${JOB_SRC[$i]}"
         start_heartbeat "[measure] ${JOB_SECTION[$i]}: scanning file tree"
         started=$SECONDS probe_rc=0
         probe_out="$(rsync "${MIRROR_ARGS[@]}" --dry-run --stats \
             "${JOB_SRC[$i]}/" "$probe_dst/" 2>/dev/null)" || probe_rc=$?
         stop_heartbeat
-        bytes="$(awk '/^Total transferred file size:/ {gsub(/,/, "", $5); print $5; exit}' <<<"$probe_out")"
-        files="$(awk '/^Number of created files:/ {gsub(/,/, "", $5); print $5; exit}' <<<"$probe_out")"
-        [[ "$files" =~ ^[0-9]+$ ]] || files="$(awk '/^Number of files:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
+        if (( MIRROR_RERUN )); then
+            bytes="$(awk '/^Total file size:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
+            files="$(awk '/^Number of files:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
+        else
+            bytes="$(awk '/^Total transferred file size:/ {gsub(/,/, "", $5); print $5; exit}' <<<"$probe_out")"
+            files="$(awk '/^Number of created files:/ {gsub(/,/, "", $5); print $5; exit}' <<<"$probe_out")"
+            [[ "$files" =~ ^[0-9]+$ ]] || files="$(awk '/^Number of files:/ {gsub(/,/, "", $4); print $4; exit}' <<<"$probe_out")"
+        fi
         if ! [[ "$bytes" =~ ^[0-9]+$ && "$files" =~ ^[0-9]+$ ]]; then
             log_warn "[measure] ${JOB_SRC[$i]}: could not read rsync stats (rc=$probe_rc)"
             WORKLOAD_INCOMPLETE=1
             continue
         fi
-        log_info "[measure] ${JOB_SECTION[$i]} ${JOB_SRC[$i]}: $(human_bytes "$bytes") / $files new files to copy ($((SECONDS - started))s)"
+        if (( MIRROR_RERUN )); then
+            log_info "[measure] ${JOB_SECTION[$i]} ${JOB_SRC[$i]}: $(human_bytes "$bytes") / $files files in the source ($((SECONDS - started))s)"
+        else
+            log_info "[measure] ${JOB_SECTION[$i]} ${JOB_SRC[$i]}: $(human_bytes "$bytes") / $files new files to copy ($((SECONDS - started))s)"
+        fi
         WORKLOAD_BYTES=$((WORKLOAD_BYTES + bytes))
         WORKLOAD_FILES=$((WORKLOAD_FILES + files))
         (( bytes > WORKLOAD_MAX_SECTION )) && WORKLOAD_MAX_SECTION=$bytes
     done
+    SOURCE_BYTES=$WORKLOAD_BYTES SOURCE_FILES=$WORKLOAD_FILES
+    if (( MIRROR_RERUN )); then
+        # Growth since the last run is what this run can add at most.
+        WORKLOAD_BYTES=$(( SOURCE_BYTES > MIRROR_PREV_BYTES ? SOURCE_BYTES - MIRROR_PREV_BYTES : 0 ))
+        WORKLOAD_FILES=$(( SOURCE_FILES > MIRROR_PREV_FILES ? SOURCE_FILES - MIRROR_PREV_FILES : 0 ))
+        log_info "[measure] sources now $(human_bytes "$SOURCE_BYTES"); the mirror held $(human_bytes "$MIRROR_PREV_BYTES") after the last run (from $MIRROR_PREV_SRC); growth $(human_bytes "$WORKLOAD_BYTES")"
+    fi
     WORKLOAD_MEASURED=1
 }
 
@@ -747,7 +811,11 @@ mirror_run_job() {
     stop_heartbeat
     JOB_RC[$i]=$rc
     local summary
-    summary="$(grep -E 'sent [0-9,]+ bytes|total size is' "$RSYNC_LOG" | tail -n 2 | sed 's/^[^]]*] //' | tr '\n' ' ')"
+    summary="$(grep -E 'sent [0-9,]+ bytes|total size' "$RSYNC_LOG" | tail -n 2 | sed 's/^[^]]*] //' | tr '\n' ' ')"
+    # rsync's log-file says "total size N", its stdout "total size is N".
+    local tsize
+    tsize="$(grep -Eo 'total size (is )?[0-9,]+' "$RSYNC_LOG" | tail -n1 | grep -Eo '[0-9,]+$' | tr -d ,)"
+    [[ "$tsize" =~ ^[0-9]+$ ]] && JOB_BYTES[$i]=$tsize
     [[ -n "$summary" ]] && log_info "[$section] rsync: $summary"
     case "$rc" in
         0)  log_ok "[$section] $src copied" ;;
@@ -763,25 +831,47 @@ mirror_verify_job() {
     # empty. On a live home, files that changed during the copy show up
     # here too; a rerun picks them up.
     local i="$1" section="${JOB_SECTION[$1]}" src="${JOB_SRC[$1]}" dst="${JOB_DST[$1]}"
-    [[ "$VERIFY_MODE" == none ]] && return 0
+    [[ "$EFFECTIVE_VERIFY" == quick || "$EFFECTIVE_VERIFY" == checksum ]] || return 0
     dry && return 0
     mirror_rsync_args "$section"
     local -a vargs=("${MIRROR_ARGS[@]}" --dry-run --itemize-changes)
-    [[ "$VERIFY_MODE" == checksum ]] && vargs+=(--checksum)
+    [[ "$EFFECTIVE_VERIFY" == checksum ]] && vargs+=(--checksum)
     local out="$RUN_LOG_DIR/verify-$i-$section.txt" rc=0 n
-    log_info "[$section] verifying $dst ($VERIFY_MODE)"
+    log_info "[$section] verifying $dst ($EFFECTIVE_VERIFY)"
     start_heartbeat "[$section] verify pass"
-    rsync "${vargs[@]}" "$src/" "$dst/" >"$out" 2>>"$RSYNC_LOG" || rc=$?
+    # LC_ALL=C: rsync then escapes newlines and non-ASCII bytes in names
+    # as \#ooo, so every entry is exactly one line of the list.
+    LC_ALL=C rsync "${vargs[@]}" "$src/" "$dst/" >"$out" 2>>"$RSYNC_LOG" || rc=$?
     stop_heartbeat
     if (( rc != 0 && rc != 23 && rc != 24 )); then
         die "[$section] verify pass failed with exit code $rc: no COMPLETE marker written"
     fi
-    n="$(grep -vc '/\.rsync-partial/' "$out" || true)"
-    JOB_VERIFY[$i]="$n"
+    # Itemize codes are YXcstpoguax. Split the differences by what they
+    # mean: new/changed/deleted is activity during the run (a rerun picks
+    # it up); metadata-only (perms, owner, group, ACL, xattr with the
+    # content and time unchanged) is not explained by activity.
+    local nn nc nd nm
+    read -r nn nc nd nm < <(awk '
+        / \.rsync-partial\// { next }
+        /^\*deleting /        { d++; next }
+        # No {9} interval: mawk (Debian/Ubuntu default awk) lacks it.
+        /^[<>ch.][fdLDS][^ ][^ ][^ ][^ ][^ ][^ ][^ ][^ ][^ ] / {
+            c = substr($0, 3, 9)
+            if (c ~ /^\++$/)                 n++
+            else if (substr(c, 1, 3) ~ /[cst]/) ch++
+            else if (c ~ /[pogaux]/)         m++
+            else                             ch++
+        }
+        END { printf "%d %d %d %d\n", n, ch, d, m }' "$out")
+    n=$((nn + nc + nd + nm))
+    JOB_VERIFY[$i]=$n JOB_V_NEW[$i]=$nn JOB_V_CHANGED[$i]=$nc JOB_V_DELETED[$i]=$nd JOB_V_META[$i]=$nm
     if (( n == 0 )); then
         log_ok "[$section] verify: mirror matches $src"
     else
-        log_warn "[$section] verify: $n path(s) differ from $src (changed during the run, or not copyable); list: $out"
+        log_warn "[$section] verify: $n difference(s) from $src: $nn new, $nc changed, $nd deleted since copied (activity during the run; the next run picks them up); list: $out"
+    fi
+    if (( nm > 0 )); then
+        log_warn "[$section] verify: $nm path(s) differ ONLY in permissions/owner/ACL/xattrs. Not explained by activity: check '$out' for lines whose code has p/o/g/a/x but no c/s/t."
     fi
 }
 
@@ -822,7 +912,11 @@ write_mirror_manifest() {
         printf '  "completed_at": %s,\n'  "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
         printf '  "run_logs": %s,\n'      "$(json_str "logs/$RUN_TS")"
         printf '  "one_file_system": %s,\n' "$( (( CROSS_FS )) && echo false || echo true)"
-        printf '  "verify": %s,\n'        "$(json_str "$VERIFY_MODE")"
+        printf '  "verify": %s,\n'        "$(json_str "$EFFECTIVE_VERIFY")"
+        local mb=0 j
+        for j in "${!JOB_SRC[@]}"; do mb=$(( mb + ${JOB_BYTES[$j]:-0} )); done
+        printf '  "mirror_bytes": %s,\n'  "$mb"
+        printf '  "mirror_files": %s,\n'  "$(( MIRROR_RERUN ? SOURCE_FILES : WORKLOAD_FILES ))"
         printf '  "sections": ['
         local first=1 s
         for s in "${SECTIONS[@]}"; do
@@ -832,9 +926,10 @@ write_mirror_manifest() {
         printf '],\n  "jobs": [\n'
         for i in "${!JOB_SRC[@]}"; do
             (( i == 0 )) || printf ',\n'
-            printf '    {"section": %s, "source": %s, "mirror": %s, "rsync_rc": %s, "verify_diffs": %s}' \
+            printf '    {"section": %s, "source": %s, "mirror": %s, "rsync_rc": %s, "verify_diffs": %s, "verify": {"new": %s, "changed": %s, "deleted": %s, "metadata_only": %s}}' \
                 "$(json_str "${JOB_SECTION[$i]}")" "$(json_str "${JOB_SRC[$i]}")" \
-                "$(json_str "${JOB_DST[$i]#"$HOST_DIR"/}")" "${JOB_RC[$i]:-null}" "${JOB_VERIFY[$i]:-null}"
+                "$(json_str "${JOB_DST[$i]#"$HOST_DIR"/}")" "${JOB_RC[$i]:-null}" "${JOB_VERIFY[$i]:-null}" \
+                "${JOB_V_NEW[$i]:-null}" "${JOB_V_CHANGED[$i]:-null}" "${JOB_V_DELETED[$i]:-null}" "${JOB_V_META[$i]:-null}"
         done
         printf '\n  ],\n  "exclude_files": {'
         local f first=1
@@ -857,15 +952,28 @@ write_complete() {
     # survive a power cut or unplug that the data did not.
     log_info "flushing to disk before writing COMPLETE"
     sync -f "$HOST_DIR" 2>/dev/null || sync
-    local tmp="$HOST_DIR/COMPLETE.tmp" i diffs=0
-    for i in "${!JOB_SRC[@]}"; do diffs=$((diffs + ${JOB_VERIFY[$i]:-0})); done
+    local tmp="$HOST_DIR/COMPLETE.tmp" i diffs=0 vn=0 vc=0 vd=0 vm=0
+    for i in "${!JOB_SRC[@]}"; do
+        diffs=$((diffs + ${JOB_VERIFY[$i]:-0}))
+        vn=$((vn + ${JOB_V_NEW[$i]:-0})) vc=$((vc + ${JOB_V_CHANGED[$i]:-0}))
+        vd=$((vd + ${JOB_V_DELETED[$i]:-0})) vm=$((vm + ${JOB_V_META[$i]:-0}))
+    done
     {
         printf 'completed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'started_at=%s\n' "$SESSION_STARTED_AT"
         printf 'user=%s\n' "$TARGET_USER"
         printf 'sections=%s\n' "${SECTIONS[*]}"
-        printf 'verify=%s\n' "$VERIFY_MODE"
-        printf 'verify_diffs=%s\n' "$diffs"
+        if [[ "$EFFECTIVE_VERIFY" == skipped ]]; then
+            printf 'verify=skipped\n'
+            printf 'verify_note=later run with --verify auto: rsync checksums every file it transfers; run --verify quick for a full comparison\n'
+        else
+            printf 'verify=%s\n' "$EFFECTIVE_VERIFY"
+            printf 'verify_diffs=%s\n' "$diffs"
+            printf 'verify_new=%s\n' "$vn"
+            printf 'verify_changed=%s\n' "$vc"
+            printf 'verify_deleted=%s\n' "$vd"
+            printf 'verify_metadata_only=%s\n' "$vm"
+        fi
         printf 'failed_path_lines=%s\n' "$(wc -l <"$HOST_DIR/failed-paths.txt" 2>/dev/null || echo 0)"
         printf 'run_logs=logs/%s\n' "$RUN_TS"
     } >"$tmp"
@@ -898,11 +1006,29 @@ print_mirror_summary() {
 
 run_mirror() {
     SESSION_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    case "$VERIFY_MODE" in
+        auto) if (( MIRROR_RERUN )); then EFFECTIVE_VERIFY=skipped; else EFFECTIVE_VERIFY=quick; fi ;;
+        none) EFFECTIVE_VERIFY=skipped ;;
+        *)    EFFECTIVE_VERIFY="$VERIFY_MODE" ;;
+    esac
+    log_info "verify: $EFFECTIVE_VERIFY$( [[ "$VERIFY_MODE" == auto ]] && echo " (auto: $( (( MIRROR_RERUN )) && echo "later run" || echo "first run"))")"
     if ! dry; then
         mkdir -p "$HOST_DIR" "$MIRROR_DIR" "$RUN_LOG_DIR"
         # The mirror holds /etc/shadow, ssh keys and other users' files.
         chown root:root "$HOST_DIR"
         chmod 0700 "$HOST_DIR"
+        # ...but let the user being backed up pass through (--x, no
+        # listing), so they can read their own copy without sudo. Below
+        # this every file keeps its original owner and mode, so this
+        # grants nothing they don't have on the live system. Re-applied
+        # every run because the chmod above resets the ACL mask.
+        if [[ "$TARGET_UID" != 0 ]]; then
+            if have_cmd setfacl && setfacl -m "u:$TARGET_UID:--x" "$HOST_DIR" 2>/dev/null; then
+                log_info "$TARGET_USER can reach their own copy without sudo: $MIRROR_DIR/home/$TARGET_USER"
+            else
+                log_warn "could not set an ACL on $HOST_DIR (setfacl missing or ACLs off): browse the mirror with sudo"
+            fi
+        fi
         mirror_lock
         # From here until the very end the mirror is "in progress".
         rm -f "$HOST_DIR/COMPLETE"
@@ -910,6 +1036,7 @@ run_mirror() {
         RSYNC_LOG="${LOG_FILE:-$RUN_LOG_DIR/run.log}"
         RSYNC_LOG="${RSYNC_LOG%.log}.rsync.log"
         : >"$RSYNC_LOG"
+        log_grant_target_read "$RSYNC_LOG"
         LOG_EXTRA_FILES+=("$RSYNC_LOG")
     fi
     log_info "mirror: $HOST_DIR"
@@ -936,7 +1063,7 @@ run_mirror() {
     write_mirror_manifest
     write_complete
     print_mirror_summary
-    log_ok "mirror complete"
+    if dry; then log_ok "dry run complete (nothing written)"; else log_ok "mirror complete"; fi
 }
 
 # ---------------------------------------------------------------
@@ -1016,7 +1143,12 @@ preflight_space() {
     # --keep-staging every staging tree stays, so 2 x total. Plus 5%
     # and 64 MiB for metadata, logs and manifests.
     local need
-    if [[ "$MODE" == mirror ]]; then
+    if [[ "$MODE" == mirror ]] && (( MIRROR_RERUN )); then
+        # Later run: growth since last time, plus 5% of the sources for
+        # files rewritten via temporary copies and for deletions that only
+        # happen at the end (--delete-after). Margin already included.
+        need=$(( WORKLOAD_BYTES + SOURCE_BYTES / 20 + 67108864 ))
+    elif [[ "$MODE" == mirror ]]; then
         # Mirror: only what is still missing. Deletions happen after the
         # copy (--delete-after), so nothing is freed early.
         need=$WORKLOAD_BYTES
@@ -1025,7 +1157,11 @@ preflight_space() {
     else
         need=$(( WORKLOAD_BYTES + WORKLOAD_MAX_SECTION ))
     fi
-    need=$(( need + need / 20 + 67108864 ))
+    # 5% + 64 MiB for metadata, logs and manifests (later mirror runs
+    # already carry their own margin, sized on the sources).
+    if ! { [[ "$MODE" == mirror ]] && (( MIRROR_RERUN )); }; then
+        need=$(( need + need / 20 + 67108864 ))
+    fi
 
     local p avail itotal ifree need_inodes
     p="$(_existing_parent "$DEST")"
@@ -1070,6 +1206,7 @@ preflight() {
     if [[ "$MODE" == mirror ]]; then
         mirror_layout
         mirror_jobs
+        mirror_load_previous
     fi
     preflight_dest_not_in_sources
     preflight_dest_fs
@@ -1109,6 +1246,17 @@ SAVE_CONFIG=0           # --save-config
 CONFIG_LOADED=""
 WIZARD_RAN=0
 declare -a STATE_ARGV=()
+
+shell_join() {
+    # Print args as a copy-pasteable command line; quote only when needed.
+    local a out=""
+    for a in "$@"; do
+        if [[ "$a" =~ ^[A-Za-z0-9_./,:=+@%^-]+$ ]]; then out+="$a "
+        else out+="$(printf '%q' "$a") "
+        fi
+    done
+    printf '%s' "${out% }"
+}
 
 default_config_path() { printf '%s/.config/scrolls/backup.conf' "$TARGET_HOME"; }
 
@@ -1205,7 +1353,7 @@ write_config() {
         for x in "${CUSTOM_PATHS[@]}"; do
             [[ " ${DEFAULT_CUSTOM_PATHS[*]} " == *" $x "* ]] || printf 'custom_path=%s\n' "$x"
         done
-        [[ "$VERIFY_MODE" == quick ]] || printf 'verify=%s\n' "$VERIFY_MODE"
+        [[ "$VERIFY_MODE" == auto ]] || printf 'verify=%s\n' "$VERIFY_MODE"
         (( CROSS_FS ))               && printf 'cross_fs=yes\n'
         (( ALLOW_UNENCRYPTED_DEST )) && printf 'allow_unencrypted_dest=yes\n'
         if [[ "$MODE" == archive ]]; then
@@ -1228,7 +1376,7 @@ state_argv() {
     STATE_ARGV=(--mode "$MODE" --dest "$DEST" --include "$(IFS=,; printf '%s' "${SECTIONS[*]}")")
     local x
     for x in "${USER_EXCLUDES[@]}"; do STATE_ARGV+=(--exclude-from "$x"); done
-    [[ "$VERIFY_MODE" == quick ]] || STATE_ARGV+=(--verify "$VERIFY_MODE")
+    [[ "$VERIFY_MODE" == auto ]] || STATE_ARGV+=(--verify "$VERIFY_MODE")
     (( CROSS_FS ))               && STATE_ARGV+=(--cross-fs)
     (( ALLOW_UNENCRYPTED_DEST )) && STATE_ARGV+=(--allow-unencrypted-dest)
     if [[ "$MODE" == archive ]]; then
@@ -1376,7 +1524,7 @@ so next time you only need:
     WIZARD_RAN=1
     state_argv
     log_info "TUI walkthrough complete. Same run without the wizard:"
-    log_info "  ./$SCRIPT $(printf '%q ' "${STATE_ARGV[@]}")"
+    log_info "  ./$SCRIPT $(shell_join "${STATE_ARGV[@]}")"
 }
 
 # ---------------------------------------------------------------
@@ -1386,7 +1534,7 @@ validate_args() {
     [[ -n "$DEST" ]]     || die "missing required --dest  (try --help)"
 
     case "$MODE" in archive|mirror) ;; *) die "--mode must be archive or mirror (got: $MODE)" ;; esac
-    case "$VERIFY_MODE" in none|quick|checksum) ;; *) die "--verify must be none, quick or checksum (got: $VERIFY_MODE)" ;; esac
+    case "$VERIFY_MODE" in auto|none|quick|checksum) ;; *) die "--verify must be auto, quick, checksum or none (got: $VERIFY_MODE)" ;; esac
     local f
     for f in "${USER_EXCLUDES[@]}"; do
         [[ -f "$f" && -r "$f" ]] || die "cannot read --exclude-from file: $f"
